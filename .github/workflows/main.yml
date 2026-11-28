@@ -17,30 +17,52 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v3
-
-      # - name: Configure AWS credentials
-      #   uses: aws-actions/configure-aws-credentials@v2
-      #   with:
-      #     aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      #     aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      #     aws-region: ${{ secrets.AWS_REGION }}
+        with:
+          fetch-depth: 2 # keep the previous commit so we can roll back
 
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubOIDC
           aws-region: ${{ secrets.AWS_REGION }}
-      
+
+      # ---- Pre-flight checks: if any of these fail, nothing is deployed ----
+
       - name: Fetch Caller Identity
-        run: | 
+        run: |
           aws sts get-caller-identity
 
-      - name: Sync to S3
+      - name: Check S3 bucket access
         run: |
-          aws s3 sync ./ ${{ secrets.S3_BUCKET }} --delete
+          aws s3 ls ${{ secrets.S3_BUCKET }} > /dev/null
+
+      - name: Check CloudFront distribution access
+        run: |
+          aws cloudfront get-distribution \
+            --id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} > /dev/null
+
+      # ---- Deploy ----
+
+      - name: Sync to S3
+        id: sync
+        run: |
+          aws s3 sync ./ ${{ secrets.S3_BUCKET }} --delete \
+            --exclude ".git/*" --exclude ".github/*"
 
       - name: Invalidate CloudFront cache
         run: |
           aws cloudfront create-invalidation \
             --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} \
             --paths "/*"
+
+      # ---- Rollback: only if something failed after the sync started ----
+
+      - name: Rollback to previous commit
+        if: failure() && steps.sync.outcome != 'skipped'
+        run: |
+          git checkout HEAD~1
+          aws s3 sync ./ ${{ secrets.S3_BUCKET }} --delete \
+            --exclude ".git/*" --exclude ".github/*"
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} \
+            --paths "/*" || echo "Warning: rollback invalidation failed; CloudFront may serve cached files until they expire."
